@@ -247,6 +247,13 @@ type turnRule struct {
 	reqs, upAt, downAt int
 }
 
+func (tr turnRule) lastAt() time.Time {
+	if tr.answered.After(tr.at) {
+		return tr.answered
+	}
+	return tr.at
+}
+
 var turnRules = struct {
 	sync.Mutex
 	m map[string]turnRule // group|conversation → what its turn's rule was
@@ -423,6 +430,7 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 		if grown, ok := outgrown(g, ctx, hit, q); ok {
 			hit = grown
 			turnRules.m[key] = turnRule{turn: turn, use: hit.Use, n: hit.N, at: now, input: tr.input, intent: q.Intent, by: tr.by, effort: tr.effort, wanted: tr.wanted, answered: tr.answered, size: size, hour: tr.hour, cold: tr.cold, down: tr.down, reqs: tr.reqs + 1, upAt: tr.upAt, downAt: tr.downAt}
+			trimByAge(turnRules.m, now, sticksMost, sticksKept, turnRule.lastAt)
 			return hit
 		}
 		if up, ok := stepUp(g, ctx, tr, hit, q, steps); ok {
@@ -613,13 +621,7 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 		input, answered, hour, cold, by = cur.input, cur.answered, cur.hour, cur.cold, cur.by
 	}
 	turnRules.m[key] = turnRule{turn: turn, use: hit.Use, n: hit.N, at: now, input: input, intent: q.Intent, ruleIntent: ruleIntent, by: by, effort: hit.Pick, wanted: hit.Wanted, answered: answered, size: size, hour: hour, cold: cold, reqs: 1}
-	if len(turnRules.m) > 4096 {
-		for k, tr := range turnRules.m {
-			if now.Sub(tr.at) > stickKeep {
-				delete(turnRules.m, k)
-			}
-		}
-	}
+	trimByAge(turnRules.m, now, sticksMost, sticksKept, turnRule.lastAt)
 	return hit
 }
 
