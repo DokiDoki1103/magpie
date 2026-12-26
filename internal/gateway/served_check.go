@@ -205,7 +205,11 @@ const (
 	// servedTokensLeast is how many tokens a call has to have written
 	// for its speed to count: a short reply's is mostly noise
 	servedTokensLeast = 20
-	servedStatsFresh  = 2 * time.Minute
+	// servedSpeedCap bounds the speed samples held per account, model and
+	// tier during aggregation: exact up to the cap, reservoir-sampled past
+	// it so high-volume providers stay bounded in memory
+	servedSpeedCap   = 2048
+	servedStatsFresh = 2 * time.Minute
 )
 
 // ServedAccount is what an account's recent calls to one model say.
@@ -243,12 +247,20 @@ type ServedStatsResult struct {
 
 var servedStatsMemo struct {
 	sync.Mutex
-	at  map[string]time.Time
-	out map[string]ServedStatsResult
+	at       map[string]time.Time
+	out      map[string]ServedStatsResult
+	inflight map[string]*servedStatsCall
+}
+
+type servedStatsCall struct {
+	done chan struct{}
+	out  ServedStatsResult
 }
 
 // ServedStats reads the provider's calls of the last week, at most once
-// in servedStatsFresh.
+// in servedStatsFresh. Concurrent callers for the same provider share a
+// single scan, and records are aggregated in a stream rather than held
+// in memory.
 func ServedStats(providerID string) ServedStatsResult {
 	servedStatsMemo.Lock()
 	if at, ok := servedStatsMemo.at[providerID]; ok && time.Since(at) < servedStatsFresh {
@@ -256,22 +268,46 @@ func ServedStats(providerID string) ServedStatsResult {
 		servedStatsMemo.Unlock()
 		return out
 	}
+	if call, ok := servedStatsMemo.inflight[providerID]; ok {
+		servedStatsMemo.Unlock()
+		<-call.done
+		return call.out
+	}
+	call := &servedStatsCall{done: make(chan struct{})}
+	if servedStatsMemo.inflight == nil {
+		servedStatsMemo.inflight = map[string]*servedStatsCall{}
+	}
+	servedStatsMemo.inflight[providerID] = call
 	servedStatsMemo.Unlock()
-	var recs []usage.Record
+
+	var out ServedStatsResult
+	ok := false
+	defer func() {
+		servedStatsMemo.Lock()
+		if ok {
+			if servedStatsMemo.at == nil {
+				servedStatsMemo.at, servedStatsMemo.out = map[string]time.Time{}, map[string]ServedStatsResult{}
+			}
+			servedStatsMemo.at[providerID], servedStatsMemo.out[providerID] = time.Now(), out
+		}
+		call.out = out
+		if servedStatsMemo.inflight[providerID] == call {
+			delete(servedStatsMemo.inflight, providerID)
+		}
+		close(call.done)
+		servedStatsMemo.Unlock()
+	}()
+
+	acc := newServedStatsAcc(providerID)
 	// magpie's own calls only: a reported call's account is a label its
 	// app wrote, never a call magpie saw the account serve
 	usage.Visit(time.Now().Add(-servedWithin), func(r usage.Record) {
 		if r.Provider == providerID && r.ProviderAccount != "" && r.Model != "" && !r.IsReported() && !r.Failed() && r.Status < 400 {
-			recs = append(recs, r)
+			acc.add(r)
 		}
 	})
-	out := servedStatsOf(providerID, recs)
-	servedStatsMemo.Lock()
-	if servedStatsMemo.at == nil {
-		servedStatsMemo.at, servedStatsMemo.out = map[string]time.Time{}, map[string]ServedStatsResult{}
-	}
-	servedStatsMemo.at[providerID], servedStatsMemo.out[providerID] = time.Now(), out
-	servedStatsMemo.Unlock()
+	out = acc.finish()
+	ok = true
 	return out
 }
 
@@ -297,90 +333,164 @@ func median(xs []float64) float64 {
 	return (s[len(s)/2-1] + s[len(s)/2]) / 2
 }
 
-// servedStatsOf is ServedStats over recs, the provider's answered calls
-// in the order they were made.
-func servedStatsOf(providerID string, recs []usage.Record) ServedStatsResult {
-	out := ServedStatsResult{Provider: providerID, Accounts: []ServedAccount{}, Models: []string{}}
-	type key struct{ account, model string }
-	type speedKey struct{ account, model, tier string }
-	byAcct := map[key][]usage.Record{}
-	var order []key
-	speeds := map[speedKey][]float64{}
-	models := map[string]int{}
-	for _, r := range recs {
-		k := key{strings.ToLower(r.ProviderAccount), r.Model}
-		if _, ok := byAcct[k]; !ok {
-			order = append(order, k)
+type servedAcctKey struct{ account, model string }
+type servedSpeedKey struct{ account, model, tier string }
+
+type servedLatestRec struct {
+	served    string
+	reasoning int
+}
+
+type servedAcctAcc struct {
+	account string
+	n       int
+	latest  [servedLatest]servedLatestRec
+	head    int
+}
+
+type servedSpeedAcc struct {
+	n       int
+	samples []float64
+}
+
+type servedStatsAcc struct {
+	providerID string
+	byAcct     map[servedAcctKey]*servedAcctAcc
+	order      []servedAcctKey
+	speeds     map[servedSpeedKey]*servedSpeedAcc
+	models     map[string]int
+	rng        uint64
+}
+
+func newServedStatsAcc(providerID string) *servedStatsAcc {
+	return &servedStatsAcc{
+		providerID: providerID,
+		byAcct:     map[servedAcctKey]*servedAcctAcc{},
+		speeds:     map[servedSpeedKey]*servedSpeedAcc{},
+		models:     map[string]int{},
+		rng:        0x9e3779b97f4a7c15,
+	}
+}
+
+func (a *servedStatsAcc) nextRand() uint64 {
+	// splitmix64 step for deterministic reservoir sampling
+	a.rng += 0x9e3779b97f4a7c15
+	z := a.rng
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+func (a *servedStatsAcc) add(r usage.Record) {
+	k := servedAcctKey{strings.ToLower(r.ProviderAccount), r.Model}
+	ac, ok := a.byAcct[k]
+	if !ok {
+		ac = &servedAcctAcc{}
+		a.byAcct[k] = ac
+		a.order = append(a.order, k)
+	}
+	ac.account = r.ProviderAccount
+	ac.n++
+	ac.latest[ac.head] = servedLatestRec{served: r.Served, reasoning: r.Reasoning}
+	ac.head = (ac.head + 1) % servedLatest
+	a.models[r.Model]++
+	if v, ok := decodeSpeed(r); ok {
+		sk := servedSpeedKey{k.account, r.Model, cmp.Or(r.TierServed, r.TierSent)}
+		sp, ok := a.speeds[sk]
+		if !ok {
+			sp = &servedSpeedAcc{}
+			a.speeds[sk] = sp
 		}
-		byAcct[k] = append(byAcct[k], r)
-		models[r.Model]++
-		if v, ok := decodeSpeed(r); ok {
-			sk := speedKey{k.account, r.Model, cmp.Or(r.TierServed, r.TierSent)}
-			speeds[sk] = append(speeds[sk], v)
+		sp.n++
+		if len(sp.samples) < servedSpeedCap {
+			sp.samples = append(sp.samples, v)
+		} else if idx := int(a.nextRand() % uint64(sp.n)); idx < servedSpeedCap {
+			sp.samples[idx] = v
 		}
 	}
-	for _, k := range order {
-		rs := byAcct[k]
-		a := ServedAccount{Account: rs[len(rs)-1].ProviderAccount, Model: k.model, N: len(rs)}
-		latest := rs[max(0, len(rs)-servedLatest):]
-		a.Latest = len(latest)
+}
+
+func (a *servedStatsAcc) finish() ServedStatsResult {
+	out := ServedStatsResult{Provider: a.providerID, Accounts: []ServedAccount{}, Models: []string{}}
+	for _, k := range a.order {
+		ac := a.byAcct[k]
+		latestN := min(ac.n, servedLatest)
+		row := ServedAccount{Account: ac.account, Model: k.model, N: ac.n, Latest: latestN}
 		other := map[string]int{}
 		var reasoning []float64
-		for _, r := range latest {
-			if r.Served != "" && relayAnother(providerID, r.Model, r.Served) {
-				a.Moved++
-				other[r.Served]++
+		for i := range latestN {
+			rec := ac.latest[i]
+			if rec.served != "" && relayAnother(a.providerID, k.model, rec.served) {
+				row.Moved++
+				other[rec.served]++
 			}
-			if r.Reasoning > 0 {
-				reasoning = append(reasoning, float64(r.Reasoning))
+			if rec.reasoning > 0 {
+				reasoning = append(reasoning, float64(rec.reasoning))
 			}
 		}
 		for m, n := range other {
-			if a.Served == "" || n > other[a.Served] || n == other[a.Served] && m < a.Served {
-				a.Served = m
+			if row.Served == "" || n > other[row.Served] || n == other[row.Served] && m < row.Served {
+				row.Served = m
 			}
 		}
-		a.Reasoning = int(median(reasoning))
+		row.Reasoning = int(median(reasoning))
 		// the tier the account was asked at most, set beside the other
 		// accounts' calls at that tier
 		var tier string
-		for sk, v := range speeds {
+		bestN := 0
+		for sk, sp := range a.speeds {
 			if sk.account == k.account && sk.model == k.model {
-				if n, m := len(v), len(speeds[speedKey{k.account, k.model, tier}]); n > m || n == m && sk.tier < tier {
-					tier = sk.tier
+				if sp.n > bestN || sp.n == bestN && sk.tier < tier {
+					tier, bestN = sk.tier, sp.n
 				}
 			}
 		}
-		mine := speeds[speedKey{k.account, k.model, tier}]
+		var mineSamples []float64
+		if mine := a.speeds[servedSpeedKey{k.account, k.model, tier}]; mine != nil {
+			row.SpeedN = mine.n
+			mineSamples = mine.samples
+		}
 		var others []float64
-		for sk, v := range speeds {
+		othersN := 0
+		for sk, sp := range a.speeds {
 			if sk.account != k.account && sk.model == k.model && sk.tier == tier {
-				others = append(others, v...)
+				othersN += sp.n
+				others = append(others, sp.samples...)
 			}
 		}
-		a.Tier, a.SpeedN, a.OthersN = tier, len(mine), len(others)
-		a.TPS, a.Others = median(mine), median(others)
+		row.Tier, row.OthersN = tier, othersN
+		row.TPS, row.Others = median(mineSamples), median(others)
 		switch {
-		case a.Moved >= servedMovedLeast && 2*a.Moved >= a.Latest:
-			a.Verdict = "moved"
-		case a.SpeedN < servedSpeedLeast || a.OthersN < servedSpeedLeast || a.TPS <= 0 || a.Others <= 0:
-		case a.TPS >= a.Others*servedSpeedApart:
-			a.Verdict = "faster"
-		case a.TPS*servedSpeedApart <= a.Others:
-			a.Verdict = "slower"
+		case row.Moved >= servedMovedLeast && 2*row.Moved >= row.Latest:
+			row.Verdict = "moved"
+		case row.SpeedN < servedSpeedLeast || row.OthersN < servedSpeedLeast || row.TPS <= 0 || row.Others <= 0:
+		case row.TPS >= row.Others*servedSpeedApart:
+			row.Verdict = "faster"
+		case row.TPS*servedSpeedApart <= row.Others:
+			row.Verdict = "slower"
 		}
-		out.Accounts = append(out.Accounts, a)
+		out.Accounts = append(out.Accounts, row)
 	}
-	for m := range models {
+	for m := range a.models {
 		out.Models = append(out.Models, m)
 	}
-	slices.SortFunc(out.Models, func(a, b string) int {
-		return cmp.Or(models[b]-models[a], strings.Compare(a, b))
+	slices.SortFunc(out.Models, func(x, y string) int {
+		return cmp.Or(a.models[y]-a.models[x], strings.Compare(x, y))
 	})
 	if len(out.Models) > 8 {
 		out.Models = out.Models[:8]
 	}
 	return out
+}
+
+// servedStatsOf is ServedStats over recs, the provider's answered calls
+// in the order they were made.
+func servedStatsOf(providerID string, recs []usage.Record) ServedStatsResult {
+	acc := newServedStatsAcc(providerID)
+	for _, r := range recs {
+		acc.add(r)
+	}
+	return acc.finish()
 }
 
 // ServedProbe is what one account's check call found: the model the

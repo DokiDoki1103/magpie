@@ -375,3 +375,69 @@ func TestCheckServedPickedAccountsAndLevel(t *testing.T) {
 		})
 	}
 }
+
+// Streaming aggregation keeps only the latest servedLatest calls per
+// account/model and bounds speed samples to servedSpeedCap, while
+// keeping exact counts and accurate verdicts over tens of thousands of
+// records.
+func TestServedStatsStreamingBoundsMemory(t *testing.T) {
+	acc := newServedStatsAcc("codex")
+	const total = 20000
+	for i := range total {
+		// early calls on fast@example.com were moved, latest servedLatest are clean
+		served := ""
+		if i < total-servedLatest {
+			served = "gpt-5.2"
+		}
+		acc.add(fastRec("fast@example.com", "gpt-5.5", 60, served))
+		acc.add(fastRec("slow@example.com", "gpt-5.5", 20, ""))
+	}
+	for sk, sp := range acc.speeds {
+		if sp.n != total {
+			t.Fatalf("%+v: n=%d, want %d", sk, sp.n, total)
+		}
+		if len(sp.samples) != servedSpeedCap {
+			t.Fatalf("%+v: len(samples)=%d, want cap %d", sk, len(sp.samples), servedSpeedCap)
+		}
+	}
+	res := acc.finish()
+	got := map[string]ServedAccount{}
+	for _, a := range res.Accounts {
+		got[a.Account] = a
+	}
+	fast := got["fast@example.com"]
+	if fast.N != total || fast.Latest != servedLatest || fast.Moved != 0 || fast.SpeedN != total || fast.OthersN != total {
+		t.Fatalf("fast: %+v", fast)
+	}
+	if fast.Verdict != "faster" {
+		t.Fatalf("fast verdict %q, want faster (tps=%.1f others=%.1f)", fast.Verdict, fast.TPS, fast.Others)
+	}
+	slow := got["slow@example.com"]
+	if slow.N != total || slow.Latest != servedLatest || slow.Verdict != "slower" {
+		t.Fatalf("slow: %+v", slow)
+	}
+}
+
+// Concurrent ServedStats calls for the same provider share a single
+// in-flight computation without racing.
+func TestServedStatsConcurrentCalls(t *testing.T) {
+	servedStatsMemo.Lock()
+	servedStatsMemo.at, servedStatsMemo.out, servedStatsMemo.inflight = nil, nil, nil
+	servedStatsMemo.Unlock()
+
+	var wg sync.WaitGroup
+	results := make([]ServedStatsResult, 8)
+	for i := range results {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = ServedStats("codex-concurrent-test")
+		}(i)
+	}
+	wg.Wait()
+	for i, r := range results {
+		if r.Provider != "codex-concurrent-test" {
+			t.Fatalf("caller %d got %+v", i, r)
+		}
+	}
+}
